@@ -1,250 +1,216 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * DS3231 I2C Real Time Clock driver
+ *
+ * The time is kept in UTC, for the years 2000 to 2099. The temperature sensor is available through hwmon.
+ * The alarms are not supported: they need the INT/SQW pin of the chip wired to a GPIO.
  */
 
-#include <linux/module.h>
-#include <linux/i2c.h>
-#include <linux/rtc.h>
-#include <linux/of.h>
-#include <linux/of_device.h>
 #include <linux/bcd.h>
-#include <linux/clk.h>
-#include <linux/debugfs.h>
-#include <linux/delay.h>
-#include <linux/fs.h>
-#include <linux/kernel.h>
+#include <linux/hwmon.h>
+#include <linux/i2c.h>
+#include <linux/module.h>
+#include <linux/of.h>
 #include <linux/regmap.h>
+#include <linux/rtc.h>
 
 #include "ds3231.h"
 
 /**
- * struct ds3231 - Data structure for the DS3231 RTC device
- * @dev: General-purpose device structure for managing the RTC device, 
- *       used for tasks like power management, logging, and error handling.
- * @client: Pointer to the I2C client structure representing the connection
- *          between the DS3231 RTC chip and the I2C subsystem.
- * @regmap: Register map structure to facilitate register access, providing 
- *          an abstraction for reading/writing device registers over I2C.
- * @rtc: RTC device structure for the DS3231, integrating with the RTC subsystem
- *       and exposing RTC-specific operations and attributes.
- * @irq: Interrupt request line number for handling hardware interrupts 
- *       (e.g., alarms) from the RTC.
- * @is_suspended: Flag indicating whether the device is currently suspended, 
- *                used for power management to track active or low-power state.
+ * struct ds3231 - driver data of one DS3231
+ * @regmap: register access over I2C
+ * @rtc: the device registered in the RTC subsystem
  */
 struct ds3231 {
-    struct device *dev;
-    struct i2c_client *client;
-    struct regmap *regmap;
-    struct rtc_device *rtc;
-    int irq;
-    bool is_suspended;
+	struct regmap *regmap;
+	struct rtc_device *rtc;
 };
 
-static const struct of_device_id ds3231_of_match[] = {
-    {.compatible = "maxim,ds3231"},
-    {},
-};
-MODULE_DEVICE_TABLE(of, ds3231_of_match);
-
-/**
- * ds3231_write_reg() - Write a value to a register on the DS3231 RTC
- * @dev: Pointer to the device structure
- * @addr: The address of the register to write to
- * @val: The value to write to the register
- *
- * This function writes a value to a register on the DS3231 RTC using the
- * provided device pointer, register address, and value. It uses the regmap
- * subsystem to perform the actual I2C write operation, and includes error
- * handling to report any I2C write failures.
- *
- * Returns: 0 on success, or an error code on failure
- */
-static int ds3231_write_reg(struct device *dev, u16 addr, u8 val)
-{
-    struct ds3231 *priv = dev_get_drvdata(dev);   // Get the pointer to the DS3231 private data
-    int err;
-
-    err = regmap_write(priv->regmap, addr, val);  // Write the value to the specified register using regmap
-    if (err)
-        dev_err(dev, "%s:i2c write failed, 0x%x = %x\n", __func__, addr, val); // Report any I2C write errors
-    
-    dev_info(dev, "%s:i2c write, 0x%x = %x\n", __func__, addr, val); // Report any I2C write
-
-    /* delay before next i2c command */
-    usleep_range(100, 110);  // Add a delay to ensure the I2C bus has enough time to settle
-
-    return err; // Return the error code (if any)
-}
-
-/**
- * ds3231_read_reg() - read a register value from the DS3231 RTC
- *
- * @dev: pointer to the device structure
- * @addr: the register address to read from
- * @val: pointer to store the value read from the register
- *
- * Return: 0 on success, negative error code on failure
- */
-static int ds3231_read_reg(struct device *dev, u16 addr, u32 *val)
-{
-    struct ds3231 *priv = dev_get_drvdata(dev);
-    int err;
-
-    /* Read the value from the register at the specified address */
-    err = regmap_read(priv->regmap, addr, val);
-    dev_info(dev, "%s:i2c read data, 0x%x = 0x%x", __func__, addr, *val);
-
-    if (err)
-        dev_err(dev, "%s:i2c read failed, 0x%x\n", __func__, addr);
-
-    /* Delay before the next I2C command to avoid overloading the bus */
-    usleep_range(100, 110);
-
-    return err;
-}
-
-void ds3231_initialize(struct device *dev)
-{
-    ds3231_write_reg(dev, DS3231_REG_ADDR_SECONDS, 0x04);
-    ds3231_write_reg(dev, DS3231_REG_ADDR_MINUTES, 0x03);
-    ds3231_write_reg(dev, DS3231_REG_ADDR_HOURS, 0x02);
-    ds3231_write_reg(dev, DS3231_REG_ADDR_DAY, 0x07);
-}
-
-static struct regmap_config ds3231_regmap_config = {
+/* No cache: the chip itself changes the time, status and temperature registers */
+static const struct regmap_config ds3231_regmap_config = {
 	.reg_bits = 8,
 	.val_bits = 8,
-	.cache_type = REGCACHE_RBTREE,
+	.max_register = DS3231_REG_TEMP_LSB,
 };
 
-static int ds3231_read_time(struct device *dev, struct rtc_time *time)
+static int ds3231_read_time(struct device *dev, struct rtc_time *tm)
 {
-    return 0;
+	struct ds3231 *priv = dev_get_drvdata(dev);
+	u8 regs[DS3231_TIME_REGS];
+	unsigned int status;
+	int err;
+
+	err = regmap_read(priv->regmap, DS3231_REG_STATUS, &status);
+	if (err)
+		return err;
+
+	/* The clock was never set, or it lost both its supply and its battery */
+	if (status & DS3231_STATUS_OSF)
+		return -EINVAL;
+
+	/* One transfer: the chip latches the time at its start, so the seconds cannot roll over in between */
+	err = regmap_bulk_read(priv->regmap, DS3231_REG_SECONDS, regs, sizeof(regs));
+	if (err)
+		return err;
+
+	tm->tm_sec = bcd2bin(regs[DS3231_REG_SECONDS] & DS3231_MASK_SECONDS);
+	tm->tm_min = bcd2bin(regs[DS3231_REG_MINUTES] & DS3231_MASK_MINUTES);
+
+	if (regs[DS3231_REG_HOURS] & DS3231_HOURS_12) {
+		/* 12 AM is hour 0 and 12 PM is hour 12 */
+		tm->tm_hour = bcd2bin(regs[DS3231_REG_HOURS] & DS3231_MASK_HOURS_12) % 12;
+		if (regs[DS3231_REG_HOURS] & DS3231_HOURS_PM)
+			tm->tm_hour += 12;
+	} else {
+		tm->tm_hour = bcd2bin(regs[DS3231_REG_HOURS] & DS3231_MASK_HOURS_24);
+	}
+
+	tm->tm_wday = (regs[DS3231_REG_DAY] & DS3231_MASK_DAY) - 1;
+	tm->tm_mday = bcd2bin(regs[DS3231_REG_DATE] & DS3231_MASK_DATE);
+	tm->tm_mon = bcd2bin(regs[DS3231_REG_MONTH] & DS3231_MASK_MONTH) - 1;
+	tm->tm_year = bcd2bin(regs[DS3231_REG_YEAR]) + 100;
+
+	return rtc_valid_tm(tm);
 }
 
-static int ds3231_set_time(struct device *dev, struct rtc_time *time)
+static int ds3231_set_time(struct device *dev, struct rtc_time *tm)
 {
-    return 0;
-}
+	struct ds3231 *priv = dev_get_drvdata(dev);
+	u8 regs[DS3231_TIME_REGS];
+	int err;
 
-static int ds3231_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
-{
-    return 0;
-}
+	/* struct rtc_time counts the years from 1900 */
+	if (tm->tm_year < 100 || tm->tm_year > 199)
+		return -EINVAL;
 
-static int ds3231_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
-{
-    return 0;
-}
+	regs[DS3231_REG_SECONDS] = bin2bcd(tm->tm_sec);
+	regs[DS3231_REG_MINUTES] = bin2bcd(tm->tm_min);
+	regs[DS3231_REG_HOURS] = bin2bcd(tm->tm_hour);	/* bit 6 clear: 24-hour mode */
+	regs[DS3231_REG_DAY] = tm->tm_wday + 1;
+	regs[DS3231_REG_DATE] = bin2bcd(tm->tm_mday);
+	regs[DS3231_REG_MONTH] = bin2bcd(tm->tm_mon + 1);
+	regs[DS3231_REG_YEAR] = bin2bcd(tm->tm_year - 100);
 
-static int ds3231_alarm_irq_enable(struct device *dev, unsigned int enabled)
-{
-    return 0;
+	err = regmap_bulk_write(priv->regmap, DS3231_REG_SECONDS, regs, sizeof(regs));
+	if (err)
+		return err;
+
+	/* The time is valid from now on */
+	return regmap_update_bits(priv->regmap, DS3231_REG_STATUS, DS3231_STATUS_OSF, 0);
 }
 
 static const struct rtc_class_ops ds3231_rtc_ops = {
 	.read_time = ds3231_read_time,
 	.set_time = ds3231_set_time,
-	.read_alarm = ds3231_read_alarm,
-	.set_alarm = ds3231_set_alarm,
-	.alarm_irq_enable = ds3231_alarm_irq_enable,
+};
+
+static umode_t ds3231_hwmon_is_visible(const void *data, enum hwmon_sensor_types type, u32 attr, int channel)
+{
+	return 0444;
+}
+
+static int ds3231_hwmon_read(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel, long *val)
+{
+	struct ds3231 *priv = dev_get_drvdata(dev);
+	u8 regs[2];
+	int err;
+
+	err = regmap_bulk_read(priv->regmap, DS3231_REG_TEMP_MSB, regs, sizeof(regs));
+	if (err)
+		return err;
+
+	/* 10-bit two's complement, left aligned, in steps of 0.25 degrees */
+	*val = ((s16)(regs[0] << 8 | regs[1]) >> 6) * 250;
+	return 0;
+}
+
+static const u32 ds3231_hwmon_temp_config[] = { HWMON_T_INPUT, 0 };
+
+static const struct hwmon_channel_info ds3231_hwmon_temp = {
+	.type = hwmon_temp,
+	.config = ds3231_hwmon_temp_config,
+};
+
+static const struct hwmon_channel_info *ds3231_hwmon_info[] = { &ds3231_hwmon_temp, NULL };
+
+static const struct hwmon_ops ds3231_hwmon_ops = {
+	.is_visible = ds3231_hwmon_is_visible,
+	.read = ds3231_hwmon_read,
+};
+
+static const struct hwmon_chip_info ds3231_hwmon_chip_info = {
+	.ops = &ds3231_hwmon_ops,
+	.info = ds3231_hwmon_info,
 };
 
 static int ds3231_probe(struct i2c_client *client, const struct i2c_device_id *id)
 {
-    struct device *dev = &client->dev;
-    struct ds3231 *priv;
-    int err = 0;
-    u32 data;
+	struct device *dev = &client->dev;
+	struct device *hwmon;
+	struct ds3231 *priv;
+	unsigned int status;
+	int err;
 
-    dev_info(&client->dev, "[DS3231]: probing Real Time Clock\n");
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
 
-    // Check if device tree support is enabled
-    if (!IS_ENABLED(CONFIG_OF) || !client->dev.of_node)
-		return -EINVAL;
+	priv->regmap = devm_regmap_init_i2c(client, &ds3231_regmap_config);
+	if (IS_ERR(priv->regmap))
+		return PTR_ERR(priv->regmap);
 
-    // Allocate memory block at 0 for ds3231 struct
-    priv = devm_kzalloc(&client->dev, sizeof(struct ds3231), GFP_KERNEL);
-    if(!priv)
-        return -ENOMEM;
+	/* The RTC core may call the operations as soon as the device is registered */
+	i2c_set_clientdata(client, priv);
 
-    // Init ds3231 struct parameters
-    priv->dev = dev;
-    priv->client = client;
-    priv->irq = client->irq;
-    // Init regmap through device management (devm) API for i2c bus (abstracts and manages low-level I2C reads and writes)
-    priv->regmap = devm_regmap_init_i2c(priv->client, &ds3231_regmap_config);
-    if(IS_ERR(priv->regmap))
-    {
-        dev_err(&client->dev, "regmap init failed: %ld\n", PTR_ERR(priv->regmap));
-        return -ENODEV;
-    }
-    // Init RTC device through device management (devm) API (Allow an RTC device to register in the kernel)
-    priv->rtc = devm_rtc_device_register(dev, "ds3231", &ds3231_rtc_ops, THIS_MODULE);
+	err = regmap_read(priv->regmap, DS3231_REG_STATUS, &status);
+	if (err) {
+		dev_err(dev, "no answer from the chip: %d\n", err);
+		return err;
+	}
+	if (status & DS3231_STATUS_OSF)
+		dev_warn(dev, "the clock was stopped, set the time\n");
+
+	/* Keep the clock running on the battery */
+	err = regmap_update_bits(priv->regmap, DS3231_REG_CONTROL, DS3231_CONTROL_EOSC, 0);
+	if (err)
+		return err;
+
+	priv->rtc = devm_rtc_device_register(dev, "ds3231", &ds3231_rtc_ops, THIS_MODULE);
 	if (IS_ERR(priv->rtc))
 		return PTR_ERR(priv->rtc);
 
-    // Set driver data so it can be retreived if needed using dev_get_drvdata() function
-    dev_set_drvdata(dev, priv);
-
-    // This is just a test (To be removed)
-    ds3231_initialize(&client->dev);
-    ds3231_read_reg(&client->dev, DS3231_REG_ADDR_SECONDS, &data);
-    ds3231_read_reg(&client->dev, DS3231_REG_ADDR_MINUTES, &data);
-    ds3231_read_reg(&client->dev, DS3231_REG_ADDR_HOURS,  &data);
-    ds3231_read_reg(&client->dev, DS3231_REG_ADDR_DAY, &data);
-
-    /* Complete IRQ handeling */
-
-	dev_info(dev, "%s:  success\n", __func__);
-
-	return err;
-}
-
-static int ds3231_remove(struct i2c_client *client)
-{
-	struct ds3231 *priv;
-
-	if (client != NULL) {
-		priv = dev_get_drvdata(&client->dev);
-		i2c_unregister_device(client);
-		client = NULL;
+	/* The clock is useful without its temperature sensor */
+	if (IS_REACHABLE(CONFIG_HWMON)) {
+		hwmon = devm_hwmon_device_register_with_info(dev, "ds3231", priv, &ds3231_hwmon_chip_info, NULL);
+		if (IS_ERR(hwmon))
+			dev_warn(dev, "no temperature sensor: %ld\n", PTR_ERR(hwmon));
 	}
 
 	return 0;
 }
 
+static const struct of_device_id ds3231_of_match[] = {
+	{ .compatible = "maxim,ds3231" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, ds3231_of_match);
+
 static const struct i2c_device_id ds3231_id[] = {
 	{ "ds3231", 0 },
-	{ },
+	{ }
 };
 MODULE_DEVICE_TABLE(i2c, ds3231_id);
 
 static struct i2c_driver ds3231_i2c_driver = {
 	.driver = {
 		.name = "ds3231",
-		.owner = THIS_MODULE,
+		.of_match_table = of_match_ptr(ds3231_of_match),
 	},
 	.probe = ds3231_probe,
-	.remove = ds3231_remove,
 	.id_table = ds3231_id,
 };
+module_i2c_driver(ds3231_i2c_driver);
 
-static int __init ds3231_init(void)
-{
-	return i2c_add_driver(&ds3231_i2c_driver);
-}
-
-static void __exit ds3231_exit(void)
-{
-	i2c_del_driver(&ds3231_i2c_driver);
-}
-
-module_init(ds3231_init);
-module_exit(ds3231_exit);
-
-MODULE_DESCRIPTION("RTC driver ds3231");
-MODULE_AUTHOR("Mohamed Lamine Kartobi <chakibdace@gmail.com>");
+MODULE_DESCRIPTION("DS3231 real time clock driver");
+MODULE_AUTHOR("Mohamed Lamine Kartobi");
 MODULE_LICENSE("GPL v2");
