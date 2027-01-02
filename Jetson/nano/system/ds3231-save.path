@@ -4,6 +4,3 @@ Description=Wait for the network time, to save it in the DS3231 clock
 
 [Path]
 PathExists=/run/systemd/timesync/synchronized
-
-[Install]
-WantedBy=multi-user.target
