@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Set the system time from the DS3231 clock
+# The network time is better, once it is there
+ConditionPathExists=!/run/systemd/timesync/synchronized
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# "-": a clock that was never set has no time to give, which is not a failure
+ExecStart=-/sbin/hwclock --hctosys --utc --rtc=/dev/rtc-ds3231

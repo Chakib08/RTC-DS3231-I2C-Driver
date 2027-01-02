@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Save the network time in the DS3231 clock
+
+[Service]
+Type=oneshot
+# Once per boot
+RemainAfterExit=yes
+ExecStart=/sbin/hwclock --systohc --utc --rtc=/dev/rtc-ds3231
