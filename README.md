@@ -52,5 +52,8 @@ The number of the device can differ: look for `ds3231` in `/sys/class/rtc/*/name
 `system/` has a udev rule and systemd units. They name the device `/dev/rtc-ds3231`, set the system time from it at boot, and save
 the network time in it once systemd-timesyncd has it.
 
+The driver looks for the clock once. `ds3231-find.service` makes it try again when the clock did not answer at boot: enable it with
+`systemctl enable ds3231-find`.
+
 [meta-custom-jetson](https://github.com/Chakib08/meta-custom-jetson) adds all of this to a Yocto image, with the driver as a
 kernel patch.

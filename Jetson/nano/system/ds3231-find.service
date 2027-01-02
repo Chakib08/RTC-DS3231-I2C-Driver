@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Find the DS3231 clock, if it did not answer when the kernel looked for it
+ConditionPathExists=/sys/bus/i2c/devices/1-0068
+
+[Service]
+# The driver looks for the clock once. Ask it again every 5 seconds, and every minute after the first one
+ExecStart=/bin/sh -c 'n=0; \
+    until [ -e /sys/bus/i2c/drivers/ds3231/1-0068 ]; do \
+        modprobe -q ds3231; \
+        echo 1-0068 > /sys/bus/i2c/drivers/ds3231/bind; \
+        n=$$((n + 1)); \
+        if [ $$n -lt 12 ]; then sleep 5; else sleep 60; fi; \
+    done 2>/dev/null'
+
+[Install]
+WantedBy=multi-user.target
